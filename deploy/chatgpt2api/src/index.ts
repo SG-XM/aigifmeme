@@ -1,5 +1,6 @@
 import { Container, ContainerProxy } from "@cloudflare/containers";
 
+import { containerAdminAction, runContainerAdmin } from "./container-admin";
 import { buildContainerEnv, instanceType, pinContainerStart } from "./container-env";
 import { handleRequest, serviceConfigured, type GateEnv } from "./gate";
 import { BRIDGE_HOST, handleStateBridge } from "./state-bridge";
@@ -59,22 +60,24 @@ export class Chatgpt2ApiContainer extends Container<Env> {
     const desiredImage = this.ctx.container?.images?.base ?? "";
     const activeImage = await this.ctx.storage.get<string>(ACTIVE_IMAGE_KEY);
 
-    if (url.pathname === "/_admin/container/restart" && request.method === "POST") {
-      await this.stopAndReset();
-      if (desiredImage) {
-        await this.ctx.storage.put(ACTIVE_IMAGE_KEY, desiredImage);
-      }
-      await this.startAndWaitForPorts({
-        ports: 80,
-        cancellationOptions: {
-          instanceGetTimeoutMS: 180_000,
-          portReadyTimeoutMS: 180_000,
+    const adminAction = containerAdminAction(url.pathname, request.method);
+    if (adminAction) {
+      return runContainerAdmin(adminAction, {
+        image: desiredImage,
+        stopAndReset: () => this.stopAndReset(),
+        start: async () => {
+          if (desiredImage) {
+            await this.ctx.storage.put(ACTIVE_IMAGE_KEY, desiredImage);
+          }
+          await this.startAndWaitForPorts({
+            ports: 80,
+            cancellationOptions: {
+              instanceGetTimeoutMS: 180_000,
+              portReadyTimeoutMS: 180_000,
+            },
+          });
         },
       });
-      return Response.json(
-        { ok: true, restarted: true, image: desiredImage },
-        { status: 200, headers: { "cache-control": "no-store" } },
-      );
     }
 
     if (this.ctx.container?.running && desiredImage && activeImage !== desiredImage) {

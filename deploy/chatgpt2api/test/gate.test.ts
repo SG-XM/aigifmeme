@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { containerAdminAction, runContainerAdmin } from "../src/container-admin.ts";
 import { instanceType, pinContainerStart } from "../src/container-env.ts";
 import {
   buildProxiedRequest,
@@ -259,4 +260,63 @@ test("container restart endpoint requires gate authentication", async () => {
   );
   assert.equal(auth.status, 200);
   assert.equal(calls.length, 1);
+});
+
+test("container stop endpoint requires gate authentication", async () => {
+  const { wake, calls } = recorder();
+  const unauth = await handleRequest(
+    new Request("https://api.aigifmeme.com/_admin/container/stop", { method: "POST" }),
+    env(),
+    wake,
+  );
+  assert.equal(unauth.status, 401);
+  assert.equal(calls.length, 0);
+
+  const auth = await handleRequest(
+    new Request("https://api.aigifmeme.com/_admin/container/stop", {
+      method: "POST",
+      headers: { authorization: `Bearer ${SECRET}` },
+    }),
+    env(),
+    wake,
+  );
+  assert.equal(auth.status, 200);
+  assert.equal(calls.length, 1);
+});
+
+function adminOps() {
+  const log: string[] = [];
+  return {
+    log,
+    ops: {
+      image: "img@sha256:abc",
+      async stopAndReset() {
+        log.push("stop");
+      },
+      async start() {
+        log.push("start");
+      },
+    },
+  };
+}
+
+test("container admin routing only matches POST stop/restart", () => {
+  assert.equal(containerAdminAction("/_admin/container/stop", "POST"), "stop");
+  assert.equal(containerAdminAction("/_admin/container/restart", "POST"), "restart");
+  assert.equal(containerAdminAction("/_admin/container/stop", "GET"), null);
+  assert.equal(containerAdminAction("/admin", "POST"), null);
+});
+
+test("stop never starts the container; restart stops then starts", async () => {
+  const stop = adminOps();
+  const stopped = await runContainerAdmin("stop", stop.ops);
+  assert.equal(stopped.status, 200);
+  assert.deepEqual(await stopped.json(), { ok: true, stopped: true });
+  assert.deepEqual(stop.log, ["stop"]);
+
+  const restart = adminOps();
+  const restarted = await runContainerAdmin("restart", restart.ops);
+  assert.equal(restarted.status, 200);
+  assert.deepEqual(await restarted.json(), { ok: true, restarted: true, image: "img@sha256:abc" });
+  assert.deepEqual(restart.log, ["stop", "start"]);
 });
