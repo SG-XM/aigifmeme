@@ -47,21 +47,48 @@ func withEnvOverride(env []string, key, value string) []string {
 	return out
 }
 
+// stateModeLocal keeps state on the local /app/data volume (VPS / plain Docker).
+// The default mode restores from and snapshots to the Worker R2 bridge (Cloudflare Containers).
+func stateModeLocal() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("STATE_MODE")), "local")
+}
+
+// vaultSecret picks the key for the encrypted credential staging vault.
+func vaultSecret(local bool) string {
+	if v := strings.TrimSpace(os.Getenv("CREDENTIAL_VAULT_SECRET")); v != "" {
+		return v
+	}
+	if local {
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv("STATE_BRIDGE_SECRET"))
+}
+
 func run() int {
+	local := stateModeLocal()
 	secret := strings.TrimSpace(os.Getenv("STATE_BRIDGE_SECRET"))
 	authKey := strings.TrimSpace(os.Getenv("CHATGPT2API_AUTH_KEY"))
-	if len(secret) < 32 || len(authKey) < 32 {
-		logMsg("missing STATE_BRIDGE_SECRET or CHATGPT2API_AUTH_KEY")
+	vaultKey := vaultSecret(local)
+	if len(authKey) < 32 || len(vaultKey) < 32 || (!local && len(secret) < 32) {
+		if local {
+			logMsg("missing CHATGPT2API_AUTH_KEY or CREDENTIAL_VAULT_SECRET (STATE_MODE=local)")
+		} else {
+			logMsg("missing STATE_BRIDGE_SECRET or CHATGPT2API_AUTH_KEY")
+		}
 		return 2
 	}
-	bridgeURL := strings.TrimSpace(os.Getenv("STATE_BRIDGE_URL"))
-	if bridgeURL == "" {
-		bridgeURL = "http://state-bridge.internal"
-	}
-	store, err := NewBridgeClient(bridgeURL, secret, nil)
-	if err != nil {
-		logMsg(fmt.Sprintf("invalid state bridge client: %v", err))
-		return 2
+	var store ObjectStore
+	if !local {
+		bridgeURL := strings.TrimSpace(os.Getenv("STATE_BRIDGE_URL"))
+		if bridgeURL == "" {
+			bridgeURL = "http://state-bridge.internal"
+		}
+		client, err := NewBridgeClient(bridgeURL, secret, nil)
+		if err != nil {
+			logMsg(fmt.Sprintf("invalid state bridge client: %v", err))
+			return 2
+		}
+		store = client
 	}
 	appDir := strings.TrimSpace(os.Getenv("CHATGPT2API_APP_DIR"))
 	if appDir == "" {
@@ -85,12 +112,14 @@ func run() int {
 	}
 
 	tracker := &DBTracker{}
-	if err := PrepareState(appDir, store, defaultPrefix, baseURL, tracker, logMsg); err != nil {
+	if local {
+		logMsg("STATE_MODE=local: using the local data volume, R2 sync disabled")
+	} else if err := PrepareState(appDir, store, defaultPrefix, baseURL, tracker, logMsg); err != nil {
 		logMsg(fmt.Sprintf("state restore failed; not starting: %v", err))
 		return 3
 	}
 
-	vault, err := NewCredentialVault(filepath.Join(appDir, "data"), secret)
+	vault, err := NewCredentialVault(filepath.Join(appDir, "data"), vaultKey)
 	if err != nil {
 		logMsg(fmt.Sprintf("failed to initialize credential vault: %v", err))
 		return 2
@@ -131,6 +160,9 @@ func run() int {
 
 	var syncMu sync.Mutex
 	flush := func(forceDB bool) bool {
+		if local {
+			return true
+		}
 		syncMu.Lock()
 		defer syncMu.Unlock()
 		if _, err := SyncUp(appDir, store, defaultPrefix, tracker, forceDB, logMsg); err != nil {
@@ -150,6 +182,11 @@ func run() int {
 
 	ticker := time.NewTicker(time.Duration(intervalSec) * time.Second)
 	defer ticker.Stop()
+	tick := ticker.C
+	if local {
+		ticker.Stop()
+		tick = nil
+	}
 
 	for {
 		select {
@@ -168,7 +205,7 @@ func run() int {
 				return 1
 			}
 			return 0
-		case <-ticker.C:
+		case <-tick:
 			flush(false)
 		case sig := <-sigCh:
 			logMsg(fmt.Sprintf("received signal %v; stopping chatgpt2api", sig))

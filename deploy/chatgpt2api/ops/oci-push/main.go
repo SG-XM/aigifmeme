@@ -116,6 +116,7 @@ func main() {
 	targetRefStr := flag.String("target", "", "Target image reference (with tag)")
 	accountID := flag.String("account", "29a44cf6b1d2c5d00f51960def5bb48d", "Cloudflare account ID")
 	rootDir := flag.String("root", ".", "deploy/chatgpt2api root directory")
+	outTar := flag.String("out-tar", "", "Write a docker-loadable tarball tagged --target instead of pushing (no registry credentials needed)")
 	flag.Parse()
 
 	if *baseRefStr == "" || *targetRefStr == "" {
@@ -123,7 +124,7 @@ func main() {
 		os.Exit(2)
 	}
 	cfToken := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_TOKEN"))
-	if cfToken == "" {
+	if cfToken == "" && *outTar == "" {
 		fmt.Fprintln(os.Stderr, "CLOUDFLARE_API_TOKEN is required")
 		os.Exit(2)
 	}
@@ -215,6 +216,26 @@ func main() {
 		fmt.Fprintf(os.Stderr, "parse target ref: %v\n", err)
 		os.Exit(1)
 	}
+	if *outTar != "" {
+		tag, err := name.NewTag(*targetRefStr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--target must be a tag for --out-tar: %v\n", err)
+			os.Exit(1)
+		}
+		if err := tarball.WriteToFile(*outTar, tag, img); err != nil {
+			fmt.Fprintf(os.Stderr, "write tarball: %v\n", err)
+			os.Exit(1)
+		}
+		digest, err := img.Digest()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "compute digest: %v\n", err)
+			os.Exit(1)
+		}
+		cfgName, _ := img.ConfigName()
+		fmt.Printf("%s manifest=%s image_id=%s\n", tag.String(), digest.String(), cfgName.String())
+		return
+	}
+
 	regHost := targetRef.Context().RegistryStr()
 	user, pass, err := fetchCFRegistryCreds(*accountID, cfToken, regHost)
 	if err != nil {
